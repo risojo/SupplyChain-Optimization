@@ -134,6 +134,24 @@ def _columna_de_etiqueta(pares: tuple[tuple[str, str], ...], etiqueta: str) -> s
     return None
 
 
+def claves_grupo(df: pd.DataFrame, atributos: list[str]) -> pd.Series:
+    """Misma etiqueta de grupo que usa el gráfico (cantón · distrito, o el cliente)."""
+    partes: list[pd.Series] = []
+    for etiqueta in atributos:
+        columna = _columna_de_etiqueta(ATRIBUTOS_PERFIL, etiqueta)
+        if columna is None or columna not in df.columns:
+            return pd.Series("", index=df.index)
+        partes.append(
+            df[columna].map(
+                lambda v: "Sin dato" if pd.isna(v) or str(v).strip() == "" else str(v).strip()
+            )
+        )
+    if len(partes) == 1:
+        return partes[0]
+    junto = pd.concat(partes, axis=1)
+    return junto.astype(str).agg(" · ".join, axis=1)
+
+
 def agregar_perfil(
     df: pd.DataFrame,
     atributos: list[str],

@@ -192,7 +192,8 @@ El mapa de Cluster es más alto.
 **Clientes** cuenta códigos. El resto (unidades vendidas, margen bruto, km desde el
 origen, km por año por cliente, % distribución, costo de distribución, TVA) se suma
 o se promedia. El gráfico va de mayor a menor, en una sola vista; un TVA negativo
-baja de cero. Debajo, el mapa de `recorte_perfil` muestra esos clientes por zonas de color
+baja de cero. El check «Graficar TVA negativos» deja solo esos grupos.
+Debajo, el mapa de `recorte_perfil` muestra esos clientes por zonas de color
 o solo por puntos de tonalidades separadas. El centro de distribución
 (9.968705177, -84.13418) se dibuja en los mapas como triángulo rojo con borde negro.
 La tabla

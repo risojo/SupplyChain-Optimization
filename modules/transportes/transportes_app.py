@@ -363,6 +363,8 @@ def _grafico_barras_perfil(
     resumen: pd.DataFrame,
     nombre_x: str,
     variables: list[str],
+    *,
+    solo_tva_negativo: bool = False,
 ) -> None:
     """Barras de mayor a menor, ocupando el eje X, con la cantidad arriba de cada una."""
     if "tr_perfil_tamano_numeros" not in st.session_state:
@@ -394,7 +396,11 @@ def _grafico_barras_perfil(
             key="tr_perfil_altura_eje",
             help="Estira el gráfico hacia arriba cuando las barras se ven muy angostas.",
         )
-    resumen = resumen.sort_values(variables[0], ascending=False, kind="mergesort")
+    resumen = resumen.sort_values(
+        variables[0],
+        ascending=solo_tva_negativo,
+        kind="mergesort",
+    )
     categorias = resumen[nombre_x].astype(str).tolist()
     n = len(resumen)
     n_var = len(variables)
@@ -402,7 +408,8 @@ def _grafico_barras_perfil(
         variable = variables[0]
         textos = [_texto_barra(v, variable) for v in resumen[variable]]
         fig = px.bar(resumen, x=nombre_x, y=variable, text=textos)
-        fig.update_traces(marker_color=_COLORES_VARIABLES[0], marker_line_width=0)
+        color_barra = "#E10600" if solo_tva_negativo else _COLORES_VARIABLES[0]
+        fig.update_traces(marker_color=color_barra, marker_line_width=0)
         fig.update_yaxes(
             title=variable,
             tickformat=_formato_variable(variable),
@@ -487,8 +494,12 @@ def _grafico_barras_perfil(
     )
     _grafico_con_scroll(fig)
     st.caption(
-        f"{n} grupos de {nombre_x} en una sola vista, de mayor a menor. "
-        "Un TVA negativo baja de cero. "
+        (
+            f"{n} grupos con TVA negativo, del más negativo al menos. "
+            if solo_tva_negativo
+            else f"{n} grupos de {nombre_x} en una sola vista, de mayor a menor. "
+        )
+        + "Un TVA negativo baja de cero. "
         "La barra de la derecha sube y baja el gráfico sin mover las barras. "
         "Los íconos marcan una zona y vuelven al tamaño original."
     )
@@ -725,19 +736,39 @@ def _render_perfilado(df: pd.DataFrame) -> None:
                 operacion = "Suma"
                 st.caption("Clientes cuenta códigos.")
 
+        solo_tva = st.checkbox(
+            "Graficar TVA negativos",
+            key="tr_perfil_tva_neg",
+            help="Deja solo los grupos cuyo TVA es menor que cero y los dibuja hacia abajo.",
+        )
+        variables_grafico = ["TVA"] if solo_tva else variables
+        nombre_x = " · ".join(atributos)
         resumen = datos.agregar_perfil(
             df,
             atributos,
-            variables,
+            variables_grafico,
             operacion,
             acotar=acotar,
         )
+        grupos_negativos: set[str] | None = None
+        if solo_tva and not resumen.empty and "TVA" in resumen.columns:
+            resumen = resumen.loc[pd.to_numeric(resumen["TVA"], errors="coerce") < 0]
+            grupos_negativos = set(resumen[nombre_x].astype(str))
         if resumen.empty:
-            st.info("No hay datos para ese cruce.")
+            st.info(
+                "Ningún grupo de este perfil tiene TVA negativo."
+                if solo_tva
+                else "No hay datos para ese cruce."
+            )
         else:
-            _grafico_barras_perfil(resumen, " · ".join(atributos), variables)
+            _grafico_barras_perfil(
+                resumen,
+                nombre_x,
+                variables_grafico,
+                solo_tva_negativo=solo_tva,
+            )
 
-    _mapa_perfil(df, atributos_mapa, acotar)
+    _mapa_perfil(df, atributos_mapa, acotar, grupos_negativos, atributos)
 
 
 _COLORES_ZONA = (
@@ -924,6 +955,8 @@ def _mapa_perfil(
     df: pd.DataFrame,
     atributos: list[str],
     acotar: str | dict[str, str] | None,
+    grupos: set[str] | None = None,
+    atributos_grupo: list[str] | None = None,
 ) -> None:
     """Mapa de los clientes del cruce, con un borde de color por zona."""
     st.markdown("##### Mapa del perfil")
@@ -931,6 +964,9 @@ def _mapa_perfil(
         st.error("La base no trae Latitud y Longitud.")
         return
     vista = datos.recorte_perfil(df, atributos, acotar)
+    if grupos is not None and atributos_grupo:
+        claves = datos.claves_grupo(vista, atributos_grupo)
+        vista = vista.loc[claves.astype(str).isin(grupos)]
     puntos = vista.dropna(subset=[datos.COL_LATITUD, datos.COL_LONGITUD])
     if puntos.empty or "Zona" not in puntos.columns:
         st.info("No hay clientes con coordenada para este perfil.")
