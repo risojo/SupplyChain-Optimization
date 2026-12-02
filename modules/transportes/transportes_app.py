@@ -28,8 +28,10 @@ for _p in (_DIR_ACTUAL, _RAIZ_PROYECTO):
 from core.auth import exigir_clave_web  # noqa: E402
 
 import transportes_datos as datos  # noqa: E402
+import transportes_osrm as vias  # noqa: E402
 
 datos = importlib.reload(datos)
+vias = importlib.reload(vias)
 
 st.set_page_config(page_title="LRI Transportes PRO", page_icon="🚚", layout="wide")
 exigir_clave_web(titulo="LRI Transportes PRO")
@@ -1232,6 +1234,188 @@ def _flechas_ruta(
     return lats, lons
 
 
+def _km_mapa(a: tuple[float, float], b: tuple[float, float]) -> float:
+    dlat = (a[0] - b[0]) * 111.0
+    coseno = math.cos(math.radians((a[0] + b[0]) / 2.0))
+    dlon = (a[1] - b[1]) * 111.0 * max(0.2, coseno)
+    return math.hypot(dlat, dlon)
+
+
+def _puntear_camino(
+    camino: list[tuple[float, float]],
+    paso_km: float = 0.16,
+) -> tuple[list[float | None], list[float | None]]:
+    """Parte un trazo de calles en trazos cortos para verse punteado."""
+    if len(camino) < 2:
+        return [], []
+    muestras = [camino[0]]
+    acumulado = 0.0
+    for origen, destino in zip(camino, camino[1:], strict=False):
+        restante = _km_mapa(origen, destino)
+        cursor = origen
+        while restante > 1e-6:
+            if acumulado + restante < paso_km:
+                acumulado += restante
+                break
+            falta = paso_km - acumulado
+            t = falta / restante
+            cursor = (
+                cursor[0] + (destino[0] - cursor[0]) * t,
+                cursor[1] + (destino[1] - cursor[1]) * t,
+            )
+            muestras.append(cursor)
+            restante = _km_mapa(cursor, destino)
+            acumulado = 0.0
+    if muestras[-1] != camino[-1]:
+        muestras.append(camino[-1])
+    lats: list[float | None] = []
+    lons: list[float | None] = []
+    for i in range(0, len(muestras) - 1, 2):
+        a = muestras[i]
+        b = muestras[i + 1]
+        lats.extend([a[0], b[0], None])
+        lons.extend([a[1], b[1], None])
+    return lats, lons
+
+
+def _centro_cluster(grupo: pd.DataFrame) -> dict[str, object]:
+    """El mismo centro del que ya sale la secuencia en el mapa."""
+    despachos: list[str] = []
+    if datos.COL_DESPACHO in grupo.columns:
+        despachos = sorted(
+            {
+                str(v).strip()
+                for v in grupo[datos.COL_DESPACHO]
+                if str(v).strip() and str(v).strip().lower() != "nan"
+            }
+        )
+    return {
+        "id": datos.NOMBRE_CENTRO,
+        "despachos": despachos,
+        "lat": datos.LAT_CENTRO,
+        "lon": datos.LON_CENTRO,
+    }
+
+
+def _filas_visita(grupo: pd.DataFrame) -> list[dict[str, object]]:
+    """Secuencia actual del segmento: el más cercano al centro medido y luego el vecino."""
+    origen = (datos.LAT_CENTRO, datos.LON_CENTRO)
+    lat = grupo[datos.COL_LATITUD].astype(float).tolist()
+    lon = grupo[datos.COL_LONGITUD].astype(float).tolist()
+    if not lat:
+        return []
+    nombres = (
+        grupo[datos.COL_NOMBRE].astype(str).tolist()
+        if datos.COL_NOMBRE in grupo.columns
+        else [""] * len(lat)
+    )
+    codigos = (
+        grupo[datos.COL_CLIENTE].astype(str).tolist()
+        if datos.COL_CLIENTE in grupo.columns
+        else [""] * len(lat)
+    )
+    primero = datos.indice_mas_cercano(lat, lon, origen)
+    orden = datos.orden_por_cercania(lat, lon, inicio=primero)
+    return [
+        {
+            "Orden": n,
+            "Código": codigos[i],
+            "Cliente": nombres[i],
+            "Latitud": lat[i],
+            "Longitud": lon[i],
+            "_i": i,
+        }
+        for n, i in enumerate(orden, start=1)
+    ]
+
+
+def _tabla_instrucciones(
+    pasos: list[dict],
+    visita: list[dict],
+    centro: str = datos.NOMBRE_CENTRO,
+) -> pd.DataFrame:
+    """Une cada maniobra de OSRM con el cliente de esa parada."""
+    destinos = {
+        int(fila["Orden"]): f"{fila['Código']} · {fila['Cliente']}".strip(" ·")
+        for fila in visita
+    }
+    filas = []
+    for paso in pasos:
+        indice = int(paso.get("destino_indice") or 0)
+        if indice <= 0:
+            destino = centro
+        else:
+            destino = destinos.get(indice, "")
+        filas.append(
+            {
+                "Parada": paso.get("parada"),
+                "Destino": destino,
+                "Carretera o vía": paso.get("carretera") or "Vía sin nombre registrado",
+                "Instrucción": paso.get("instruccion") or "",
+                "Distancia km": round(float(paso.get("km") or 0), 2),
+                "Minutos": round(float(paso.get("minutos") or 0), 1),
+            }
+        )
+    return pd.DataFrame(filas)
+
+
+def _clave_osrm(corte: str, objetivo: int, zona: str, puntos: list[tuple[float, float]]) -> str:
+    coords = ";".join(f"{lat:.6f},{lon:.6f}" for lat, lon in puntos)
+    return f"{corte}|{objetivo}|{datos.NOMBRE_CENTRO}|{zona}|v5|{coords}"
+
+
+def _desplazar_camino(
+    camino: list[tuple[float, float]],
+    metros: float,
+) -> list[tuple[float, float]]:
+    """Separa unos metros las rutas que comparten calle, solo para poder verlas."""
+    if len(camino) < 1 or abs(metros) < 1:
+        return list(camino)
+    coseno = math.cos(math.radians(camino[0][0]))
+    dlon = metros / (111_320.0 * max(0.2, coseno))
+    return [(punto[0], punto[1] + dlon) for punto in camino]
+
+
+def _flechas_camino(
+    camino: list[tuple[float, float]],
+    cada_km: float = 2.8,
+) -> tuple[list[float | None], list[float | None]]:
+    """Flechas chicas sobre el trazo de la carretera, sin cambiar el recorrido."""
+    lats: list[float | None] = []
+    lons: list[float | None] = []
+    if len(camino) < 2:
+        return lats, lons
+    recorrido = 0.0
+    proximo = cada_km
+    for origen, destino in zip(camino, camino[1:], strict=False):
+        tramo = _km_mapa(origen, destino)
+        if tramo < 1e-6:
+            continue
+        while recorrido + tramo >= proximo - 1e-9:
+            t = min(1.0, max(0.0, (proximo - recorrido) / tramo))
+            punta = (
+                origen[0] + (destino[0] - origen[0]) * t,
+                origen[1] + (destino[1] - origen[1]) * t,
+            )
+            coseno = math.cos(math.radians(punta[0]))
+            dlat = (destino[0] - origen[0]) * 111.0
+            dlon = (destino[1] - origen[1]) * 111.0 * max(0.2, coseno)
+            largo = math.hypot(dlat, dlon) or 1.0
+            norte, este = dlat / largo, dlon / largo
+            retro, ala = 0.14, 0.055
+            base = (
+                punta[0] - norte * retro / 111.0,
+                punta[1] - este * retro / (111.0 * max(0.2, coseno)),
+            )
+            lateral_lat = este * ala / 111.0
+            lateral_lon = norte * ala / (111.0 * max(0.2, coseno))
+            lats.extend([base[0] + lateral_lat, punta[0], base[0] - lateral_lat, None])
+            lons.extend([base[1] - lateral_lon, punta[1], base[1] + lateral_lon, None])
+            proximo += cada_km
+        recorrido += tramo
+    return lats, lons
+
+
 def _render_cluster(df: pd.DataFrame, corte: str) -> None:
     columna = datos.columna_corte("cluster", corte)
     _cabecera(f"Cluster por {corte.lower()}")
@@ -1277,7 +1461,7 @@ def _render_cluster(df: pd.DataFrame, corte: str) -> None:
         for _, fila in resumen.iterrows()
     }
     st.markdown("**Ver en el mapa**")
-    st.caption("Marque un segmento para ver solo sus clientes. Sin marcas se ven todos.")
+    st.caption("Marque uno o varios segmentos. Cada uno conserva su propia secuencia de visita.")
     columnas_check = st.columns(4)
     elegidos: list[str] = []
     for i, zona in enumerate(zonas):
@@ -1290,11 +1474,58 @@ def _render_cluster(df: pd.DataFrame, corte: str) -> None:
                 elegidos.append(zona)
     visibles = elegidos or zonas
     detalle = bool(elegidos)
+    secuencias = {
+        zona: _filas_visita(mapa[mapa["Zona"] == zona])
+        for zona in elegidos
+    }
+    centros = {
+        zona: _centro_cluster(mapa[mapa["Zona"] == zona])
+        for zona in zonas
+    }
+    color_fijo = {
+        zona: _COLORES_CLUSTER[i % len(_COLORES_CLUSTER)]
+        for i, zona in enumerate(zonas)
+    }
+    clave_ruta = f"tr_ruta_general_{corte}_{int(objetivo)}"
+    usar_vias = bool(st.session_state.get(clave_ruta, False))
+    clave_destacar = f"tr_cluster_instruccion_{corte}_{int(objetivo)}"
+    destacar = st.session_state.get(clave_destacar, "")
+    if destacar not in elegidos:
+        destacar = ""
+    rutas_via: dict[str, dict] = {}
+    fallos: dict[str, dict] = {}
+    if usar_vias and elegidos:
+        cache = st.session_state.setdefault("tr_osrm_cache", {})
+        pendientes = []
+        for zona in elegidos:
+            filas = secuencias[zona]
+            centro = centros[zona]
+            puntos = [(float(centro["lat"]), float(centro["lon"]))] + [
+                (float(fila["Latitud"]), float(fila["Longitud"])) for fila in filas
+            ]
+            clave = _clave_osrm(corte, int(objetivo), zona, puntos)
+            if clave not in cache:
+                pendientes.append((zona, puntos, clave))
+        if pendientes:
+            barra = st.progress(0.0, text="Rutas por carretera")
+            for i, (zona, puntos, clave) in enumerate(pendientes):
+                barra.progress(i / len(pendientes), text=f"Ruta por carretera · {zona}")
+                cache[clave] = vias.ruta_en_orden(puntos)
+            barra.progress(1.0, text="Rutas listas")
+            barra.empty()
+        for zona in elegidos:
+            filas = secuencias[zona]
+            centro = centros[zona]
+            puntos = [(float(centro["lat"]), float(centro["lon"]))] + [
+                (float(fila["Latitud"]), float(fila["Longitud"])) for fila in filas
+            ]
+            resultado = cache[_clave_osrm(corte, int(objetivo), zona, puntos)]
+            if resultado["ok"]:
+                rutas_via[zona] = resultado
+            else:
+                fallos[zona] = resultado
     if detalle:
-        color_de = {
-            zona: _COLORES_CLUSTER[i % len(_COLORES_CLUSTER)]
-            for i, zona in enumerate(visibles)
-        }
+        color_de = {zona: color_fijo[zona] for zona in visibles}
     else:
         color_de = {
             zona: _color_visible(color)
@@ -1303,8 +1534,9 @@ def _render_cluster(df: pd.DataFrame, corte: str) -> None:
     fig = go.Figure()
     salida_lat: list[float | None] = []
     salida_lon: list[float | None] = []
-    origen_centro = (datos.LAT_CENTRO, datos.LON_CENTRO)
-    for zona in visibles:
+    lats_mapa: list[float] = []
+    lons_mapa: list[float] = []
+    for n_ruta, zona in enumerate(visibles):
         grupo = mapa[mapa["Zona"] == zona]
         lat = grupo[datos.COL_LATITUD].astype(float).tolist()
         lon = grupo[datos.COL_LONGITUD].astype(float).tolist()
@@ -1315,38 +1547,136 @@ def _render_cluster(df: pd.DataFrame, corte: str) -> None:
             if datos.COL_NOMBRE in grupo.columns
             else [zona] * len(lat)
         )
-        primero = datos.indice_mas_cercano(lat, lon, origen_centro)
-        tramo_lat, tramo_lon = _linea_punteada(
-            origen_centro,
-            (lat[primero], lon[primero]),
+        codigos = (
+            grupo[datos.COL_CLIENTE].astype(str).tolist()
+            if datos.COL_CLIENTE in grupo.columns
+            else [""] * len(lat)
         )
-        salida_lat.extend(tramo_lat)
-        salida_lon.extend(tramo_lon)
-        if detalle:
-            fl_lat, fl_lon = _flechas_ruta(
-                list(zip(lat, lon, strict=False)),
-                inicio=primero,
+        centro = centros.get(zona) or {
+            "id": datos.NOMBRE_CENTRO,
+            "lat": datos.LAT_CENTRO,
+            "lon": datos.LON_CENTRO,
+        }
+        origen_centro = (float(centro["lat"]), float(centro["lon"]))
+        primero = datos.indice_mas_cercano(lat, lon, (datos.LAT_CENTRO, datos.LON_CENTRO))
+        numeros = [""] * len(lat)
+        if zona in secuencias:
+            for fila in secuencias[zona]:
+                numeros[int(fila["_i"])] = str(fila["Orden"])
+        acum = {}
+        for tramo in (rutas_via.get(zona) or {}).get("tramos") or []:
+            acum[int(tramo["parada"])] = tramo
+        textos = []
+        for i in range(len(lat)):
+            if numeros[i]:
+                linea = f"Visita {numeros[i]} · {codigos[i]} · {nombres[i]}"
+                dato = acum.get(int(numeros[i]))
+                if dato:
+                    linea += (
+                        f"<br>{zona} · {centro['id']}"
+                        f"<br>{float(dato['km_acum']):.1f} km · {float(dato['min_acum']):.0f} min"
+                    )
+                textos.append(linea)
+            else:
+                textos.append(nombres[i])
+        activo = (not destacar) or zona == destacar
+        ancho = 6 if zona == destacar else (3 if destacar else 5)
+        if zona in rutas_via:
+            desplazamiento = 0 if n_ruta == 0 else (14 if n_ruta % 2 else -14) * ((n_ruta + 1) // 2)
+            salida = _desplazar_camino(
+                [(p[0], p[1]) for p in rutas_via[zona]["salida"]],
+                desplazamiento,
             )
+            recorrido = _desplazar_camino(
+                [(p[0], p[1]) for p in rutas_via[zona]["recorrido"]],
+                desplazamiento,
+            )
+            for punto in salida + recorrido:
+                lats_mapa.append(punto[0])
+                lons_mapa.append(punto[1])
+            p_lat, p_lon = _puntear_camino(salida)
             fig.add_trace(
                 go.Scattermap(
-                    lat=fl_lat,
-                    lon=fl_lon,
+                    lat=p_lat,
+                    lon=p_lon,
                     mode="lines",
-                    line=dict(color="#111111", width=2),
+                    line=dict(color="#111111", width=5),
                     name=zona,
                     hoverinfo="skip",
                     showlegend=False,
+                    legendgroup=zona,
                 )
             )
+            if len(recorrido) >= 2:
+                fig.add_trace(
+                    go.Scattermap(
+                        lat=[p[0] for p in recorrido],
+                        lon=[p[1] for p in recorrido],
+                        mode="lines",
+                        line=dict(color="#F4F7FB", width=ancho + 3),
+                        hoverinfo="skip",
+                        showlegend=False,
+                        legendgroup=zona,
+                    )
+                )
+                fig.add_trace(
+                    go.Scattermap(
+                        lat=[p[0] for p in recorrido],
+                        lon=[p[1] for p in recorrido],
+                        mode="lines",
+                        line=dict(color=color_de[zona], width=ancho),
+                        name=f"{zona} · {lugares.get(zona, zona).split(' · ')[0]}",
+                        hoverinfo="skip",
+                        legendgroup=zona,
+                    )
+                )
+                fl_lat, fl_lon = _flechas_camino(recorrido)
+                if fl_lat:
+                    fig.add_trace(
+                        go.Scattermap(
+                            lat=fl_lat,
+                            lon=fl_lon,
+                            mode="lines",
+                            line=dict(color=color_de[zona], width=2),
+                            hoverinfo="skip",
+                            showlegend=False,
+                            legendgroup=zona,
+                        )
+                    )
+        else:
+            if not (usar_vias and zona in fallos):
+                tramo_lat, tramo_lon = _linea_punteada(origen_centro, (lat[primero], lon[primero]))
+                salida_lat.extend(tramo_lat)
+                salida_lon.extend(tramo_lon)
+            if detalle and not (usar_vias and zona in fallos):
+                fl_lat, fl_lon = _flechas_ruta(
+                    list(zip(lat, lon, strict=False)),
+                    inicio=primero,
+                )
+                fig.add_trace(
+                    go.Scattermap(
+                        lat=fl_lat,
+                        lon=fl_lon,
+                        mode="lines",
+                        line=dict(color="#111111", width=2),
+                        name=zona,
+                        hoverinfo="skip",
+                        showlegend=False,
+                    )
+                )
         fig.add_trace(
             go.Scattermap(
                 lat=lat,
                 lon=lon,
-                mode="markers",
+                mode="markers+text" if detalle else "markers",
                 marker=dict(size=18 if detalle else 11, color=color_de[zona]),
                 name=zona,
-                text=nombres,
-                hovertemplate="%{text}<br>" + zona + "<extra></extra>",
+                text=numeros if detalle else textos,
+                textfont=dict(color="#FFFFFF", size=12),
+                hovertemplate="%{customdata}<extra></extra>",
+                customdata=textos,
+                legendgroup=zona,
+                showlegend=zona not in rutas_via,
             )
         )
         if detalle:
@@ -1356,17 +1686,16 @@ def _render_cluster(df: pd.DataFrame, corte: str) -> None:
                     lon=lon,
                     mode="markers",
                     marker=dict(size=7, color="#FFFFFF"),
-                    name=zona,
-                    text=nombres,
-                    hovertemplate="%{text}<br>" + zona + "<extra></extra>",
+                    hoverinfo="skip",
                     showlegend=False,
+                    legendgroup=zona,
                 )
             )
-    vistos = mapa[mapa["Zona"].isin(visibles)]
-    span = max(
-        float(vistos[datos.COL_LATITUD].max() - vistos[datos.COL_LATITUD].min()),
-        float(vistos[datos.COL_LONGITUD].max() - vistos[datos.COL_LONGITUD].min()),
-    )
+        lats_mapa.extend(lat)
+        lons_mapa.extend(lon)
+    lats_mapa.append(datos.LAT_CENTRO)
+    lons_mapa.append(datos.LON_CENTRO)
+    span = max(max(lats_mapa) - min(lats_mapa), max(lons_mapa) - min(lons_mapa))
     if span > 0.8:
         zoom = 8
     elif span > 0.25:
@@ -1380,11 +1709,11 @@ def _render_cluster(df: pd.DataFrame, corte: str) -> None:
     fig.update_layout(
         map_style="open-street-map",
         map_center=dict(
-            lat=float(vistos[datos.COL_LATITUD].mean()),
-            lon=float(vistos[datos.COL_LONGITUD].mean()),
+            lat=(min(lats_mapa) + max(lats_mapa)) / 2,
+            lon=(min(lons_mapa) + max(lons_mapa)) / 2,
         ),
         map_zoom=zoom,
-        height=760,
+        height=560,
         margin=dict(l=0, r=0, t=0, b=0),
         paper_bgcolor=_PLOTLY_PAPER,
         legend=dict(font=dict(color="#FFFFFF"), bgcolor="rgba(4,14,26,0.82)"),
@@ -1396,24 +1725,203 @@ def _render_cluster(df: pd.DataFrame, corte: str) -> None:
                 lat=salida_lat,
                 lon=salida_lon,
                 mode="lines",
-                line=dict(color="#111111", width=2),
+                line=dict(color="#111111", width=4),
                 name="Salida del centro",
                 hovertemplate="Salida del centro de distribución<extra></extra>",
             )
         )
     _marca_centro(fig)
     st.plotly_chart(fig, width="stretch", config={"displayModeBar": False})
-    st.caption(
-        "La línea punteada negra sale del centro de distribución "
-        "hasta el cliente más cercano de cada segmento."
-    )
-    if elegidos:
-        st.caption(
-            "Solo "
-            + ", ".join(f"{zona} ({clientes_de.get(zona, 0)} clientes)" for zona in elegidos)
-            + ". Desde ese primer cliente, la flecha negra sigue al más cercano. "
-            "Más adelante se ajusta a las carreteras."
+    _espacio, _casilla = st.columns([4, 1])
+    with _casilla:
+        st.checkbox(
+            "RUTA POR CARRETERA",
+            key=clave_ruta,
+            help="Convierte todos los segmentos marcados en recorridos por carretera, cada uno con su color.",
         )
+    for zona, resultado in fallos.items():
+        st.warning(
+            f"{zona} no tiene recorrido por carretera. {resultado['error']} "
+            "Ese segmento no se dibuja con línea recta mientras el check está activo."
+        )
+    if usar_vias and not elegidos:
+        st.caption("Marque un segmento para calcular su ruta. Sin segmentos no se consulta OSRM.")
+    if rutas_via:
+        minutos = [float(rutas_via[z]["minutos"]) for z in elegidos if z in rutas_via]
+        kilometros = [float(rutas_via[z]["distancia_km"]) for z in elegidos if z in rutas_via]
+        st.markdown("**Resumen logístico**")
+        m1, m2, m3, m4, m5 = st.columns(5)
+        m1.metric("Rutas", len(rutas_via))
+        m2.metric("Clientes", sum(len(secuencias[z]) for z in rutas_via))
+        m3.metric("Centros", len({str(centros[z]["id"]) for z in rutas_via}))
+        m4.metric("Kilómetros", f"{sum(kilometros):.1f}")
+        m5.metric("Conducción acumulada", f"{sum(minutos):.0f} min")
+        st.caption(
+            f"Operación en paralelo: {max(minutos):.0f} min, si los vehículos salen al mismo tiempo. "
+            "La conducción acumulada suma cada camión."
+        )
+        for zona in elegidos:
+            if zona not in rutas_via:
+                continue
+            for aviso in rutas_via[zona].get("avisos") or []:
+                indice = int(aviso["indice"])
+                if indice <= 0:
+                    quien = str(centros[zona]["id"])
+                else:
+                    visita_aviso = next(
+                        (fila for fila in secuencias[zona] if int(fila["Orden"]) == indice),
+                        None,
+                    )
+                    quien = (
+                        f"{visita_aviso['Código']} · {visita_aviso['Cliente']}"
+                        if visita_aviso
+                        else f"parada {indice}"
+                    )
+                st.caption(
+                    f"{zona}: {quien} quedó a {float(aviso['metros']):.0f} m de la calle que usó OSRM."
+                )
+        st.caption(
+            "Cada color es un segmento. El tramo punteado negro sale del centro "
+            "por la calle hasta el primer cliente. Después la línea es continua. No hay regreso al centro."
+        )
+        filas_tabla = []
+        for zona in elegidos:
+            if zona not in rutas_via:
+                continue
+            ruta = rutas_via[zona]
+            filas_tabla.append(
+                {
+                    "Color": color_de[zona],
+                    "Centro de distribución": centros[zona]["id"],
+                    "Cluster": zona,
+                    "Zona": lugares.get(zona, ""),
+                    "Clientes": len(secuencias[zona]),
+                    "Distancia km": round(float(ruta["distancia_km"]), 1),
+                    "Minutos": round(float(ruta["minutos"]), 0),
+                }
+            )
+        filas_tabla.append(
+            {
+                "Color": "",
+                "Centro de distribución": "",
+                "Cluster": "Total",
+                "Zona": "",
+                "Clientes": sum(int(fila["Clientes"]) for fila in filas_tabla),
+                "Distancia km": round(sum(float(fila["Distancia km"]) for fila in filas_tabla), 1),
+                "Minutos": round(sum(float(fila["Minutos"]) for fila in filas_tabla), 0),
+            }
+        )
+        st.markdown("**Resumen de rutas**")
+        st.dataframe(pd.DataFrame(filas_tabla), width="stretch", hide_index=True)
+        st.markdown("**Instrucciones de conducción**")
+        zona_inst = st.selectbox(
+            "Ruta",
+            [zona for zona in elegidos if zona in rutas_via],
+            key=f"tr_cluster_instruccion_{corte}_{int(objetivo)}",
+            help="Esa ruta se dibuja más gruesa. Las demás siguen en el mapa.",
+        )
+        visita = secuencias[zona_inst]
+        por_orden = {int(fila["Orden"]): fila for fila in visita}
+        filas_tramo = []
+        for tramo in rutas_via[zona_inst].get("tramos") or []:
+            parada = int(tramo["parada"])
+            cliente = por_orden.get(parada)
+            anterior = por_orden.get(parada - 1)
+            if parada == 1:
+                origen = str(centros[zona_inst]["id"])
+            else:
+                origen = (
+                    f"{anterior['Código']} · {anterior['Cliente']}" if anterior else ""
+                )
+            destino = (
+                f"{cliente['Código']} · {cliente['Cliente']}" if cliente else ""
+            )
+            vias_nom = tramo.get("vias") or []
+            filas_tramo.append(
+                {
+                    "Parada": parada,
+                    "Código": cliente["Código"] if cliente else "",
+                    "Cliente": cliente["Cliente"] if cliente else "",
+                    "Origen": origen,
+                    "Destino": destino,
+                    "Carreteras": ", ".join(vias_nom) if vias_nom else "Vía sin nombre registrado",
+                    "Km tramo": round(float(tramo["km"]), 2),
+                    "Km acumulados": round(float(tramo["km_acum"]), 2),
+                    "Minutos tramo": round(float(tramo["minutos"]), 1),
+                    "Minutos acumulados": round(float(tramo["min_acum"]), 1),
+                }
+            )
+        st.dataframe(pd.DataFrame(filas_tramo), width="stretch", hide_index=True)
+        for tramo in rutas_via[zona_inst].get("tramos") or []:
+            parada = int(tramo["parada"])
+            cliente = por_orden.get(parada)
+            titulo = f"Parada {parada}"
+            if cliente:
+                titulo += f" · {cliente['Código']} · {cliente['Cliente']}"
+            with st.expander(titulo):
+                pasos = tramo.get("pasos") or []
+                if not pasos:
+                    st.caption("OSRM no devolvió maniobras de este tramo. No se inventan instrucciones.")
+                else:
+                    st.dataframe(
+                        _tabla_instrucciones(pasos, visita, str(centros[zona_inst]["id"])),
+                        width="stretch",
+                        hide_index=True,
+                    )
+    else:
+        st.caption(
+            "La línea punteada negra sale del centro de distribución "
+            "hasta el cliente más cercano de cada segmento."
+        )
+        if elegidos:
+            st.caption(
+                "Solo "
+                + ", ".join(f"{zona} ({clientes_de.get(zona, 0)} clientes)" for zona in elegidos)
+                + ". Desde ese primer cliente, la flecha negra sigue al más cercano."
+            )
+    with st.expander("Diagnóstico técnico"):
+        if not elegidos:
+            st.caption("Marque un segmento para ver por qué su ruta entra o no a OSRM.")
+        else:
+            filas_diag = []
+            for zona in elegidos:
+                centro = centros[zona]
+                filas = secuencias[zona]
+                validas = 0
+                for fila in filas:
+                    try:
+                        lat = float(fila["Latitud"])
+                        lon = float(fila["Longitud"])
+                    except (TypeError, ValueError):
+                        continue
+                    if math.isfinite(lat) and math.isfinite(lon) and -90 <= lat <= 90 and -180 <= lon <= 180:
+                        validas += 1
+                resultado = rutas_via.get(zona) or fallos.get(zona) or {}
+                if not usar_vias:
+                    estado = "Check apagado. No se consultó OSRM."
+                elif zona in rutas_via:
+                    estado = "Recorrido por carretera"
+                else:
+                    estado = "Sin recorrido por carretera"
+                filas_diag.append(
+                    {
+                        "Cluster": zona,
+                        "Centro": centro["id"],
+                        "Despachos": ", ".join(centro.get("despachos") or []),
+                        "Coordenadas del centro": f"{float(centro['lat']):.6f}, {float(centro['lon']):.6f}",
+                        "Clientes": len(filas),
+                        "Coordenadas válidas": validas,
+                        "Puntos enviados": int(resultado.get("puntos_enviados") or 0),
+                        "HTTP": resultado.get("http") if resultado.get("http") is not None else "",
+                        "Código OSRM": resultado.get("codigo") or "",
+                        "Error": resultado.get("error") or "",
+                        "Tramos": len(resultado.get("tramos") or []),
+                        "Puntos de geometría": int(resultado.get("puntos_geometria") or 0),
+                        "Distancia km": round(float(resultado.get("distancia_km") or 0), 2),
+                        "Estado": estado,
+                    }
+                )
+            st.dataframe(pd.DataFrame(filas_diag), width="stretch", hide_index=True)
     with st.container(border=True):
         st.dataframe(resumen, width="stretch", height=420, hide_index=True)
 

@@ -23,6 +23,7 @@ Misma idea que Inventory Pro: botones de acción y, debajo, el corte geográfico
 |---------|-----------|
 | `transportes_app.py` | Shell Streamlit: sidebar, título y vistas |
 | `transportes_datos.py` | Lee la hoja `Template clientes y rutas` |
+| `transportes_osrm.py` | Ruta por carretera de una secuencia ya ordenada. No reordena clientes |
 | `transportes_theme.css` | Paleta Premium Dark Blue (solo apariencia) |
 | `view.py` | Aviso al orquestador; no es la app |
 
@@ -33,4 +34,4 @@ El perfilado abre con el número de clientes por distrito: el grupo de la barra 
 ## Estado
 
 Menú operativo. Cluster y el diseño de rutas nuevas quedan para el siguiente paso;
-hoy Cluster arma segmentos de 15 a 25 clientes por cercanía. Cada segmento sale del centro de distribución con una línea punteada negra hasta su cliente más cercano. Rutas muestra las rutas ya cargadas.
+hoy Cluster arma segmentos de 15 a 25 clientes por cercanía. La ruta por carretera sale del mismo centro que la secuencia (9.968705177, -84.13418). El check «RUTA POR CARRETERA» está debajo del mapa, a la derecha, y convierte todos los segmentos marcados en recorridos por calle. El mapa usa el ancho del área de trabajo. El orden de visita no cambia. Debajo quedan el resumen, la tabla de rutas, las instrucciones y el diagnóstico. El servidor OSRM se define con la variable `OSRM_BASE_URL`. Rutas muestra las rutas ya cargadas.

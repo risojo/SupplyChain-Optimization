@@ -25,7 +25,7 @@ COL_DISTRITO = "Distrito"
 COL_LONGITUD = "Longitud"
 COL_LATITUD = "Latitud"
 
-# Origen de las rutas. El mapa lo dibuja como triángulo rojo con borde negro.
+# Origen medido de las rutas. El mapa lo dibuja como triángulo rojo con borde negro.
 LAT_CENTRO = 9.968705177
 LON_CENTRO = -84.13418
 NOMBRE_CENTRO = "Centro de distribución"

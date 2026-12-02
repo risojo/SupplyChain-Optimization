@@ -199,7 +199,7 @@ o solo por puntos de tonalidades separadas. El centro de distribución
 La tabla
 completa del Excel está en Base de datos.
 
-El modelo de clusters está en `transportes_datos.segmentar_por_cercania`: segmentos de 15 a 25 clientes, juntos por latitud y longitud. Cada segmento sale del centro de distribución con una línea punteada negra hasta el cliente más cercano. El diseño de rutas nuevas sobre carretera sigue pendiente, no va en `transportes_app.py`.
+El modelo de clusters está en `transportes_datos.segmentar_por_cercania`: segmentos de 15 a 25 clientes, juntos por latitud y longitud. Cada segmento sale del mismo centro que ya usa la secuencia. El check «RUTA POR CARRETERA» queda debajo del mapa, a la derecha, y pide a OSRM (`transportes_osrm.py`, steps y alternatives false) el recorrido por calle de todos los segmentos marcados. No reordena clientes ni cambia el clúster. Debajo van el resumen, la tabla de rutas, las instrucciones y un diagnóstico. El mapa ocupa el ancho del área de trabajo. El servidor se configura con `OSRM_BASE_URL`.
 
 ## Deploy
 
