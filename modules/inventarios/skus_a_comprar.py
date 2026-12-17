@@ -10,6 +10,7 @@ Uso desde la app:
     skus_a_comprar.render_stock_seguridad(df, params)
     skus_a_comprar.render_demanda_tiempo_entrega(df, params)
     skus_a_comprar.render_cantidad_minima(df, params)
+    skus_a_comprar.render_meses_inventario(df, params)
 """
 from __future__ import annotations
 
@@ -40,14 +41,18 @@ HERRAMIENTA_BASE_DATOS = "Base de datos"
 HERRAMIENTA_STOCK_SEGURIDAD = "Stock de seguridad"
 HERRAMIENTA_DEMANDA_TR = "Demanda en el tiempo de entrega"
 HERRAMIENTA_CANTIDAD_MINIMA = "Cantidad mínima por SKU"
+HERRAMIENTA_MESES_INVENTARIO = "Meses de inventario"
 HERRAMIENTA_ASISTENTE = "Asistente Inteligente de Inventarios LRI"
 HERRAMIENTAS_MODO = (
     HERRAMIENTA_BASE_DATOS,
     HERRAMIENTA_STOCK_SEGURIDAD,
     HERRAMIENTA_DEMANDA_TR,
     HERRAMIENTA_CANTIDAD_MINIMA,
+    HERRAMIENTA_MESES_INVENTARIO,
     HERRAMIENTA_ASISTENTE,
 )
+CORTES_MESES_INVENTARIO = (3, 4, 5, 6, 12, 24)
+COL_MESES_INVENTARIO_FINAL = "meses de inventario"
 
 COL_STOCK_SEGURIDAD = "stock de seguridad"
 COL_DEMANDA_DIARIA = "demanda diaria"
@@ -1707,6 +1712,164 @@ def render_demanda_tiempo_entrega(df: pd.DataFrame, params: dict[str, Any]) -> N
     if COL_DEMANDA_TR in df.columns:
         st.caption("La sesión ya tiene la columna `demanda en el tiempo de entrega`.")
 
+    _dataframe_misma_foto(tabla)
+
+
+def calcular_demanda_promedio_mensual_bultos(df: pd.DataFrame) -> pd.Series:
+    """Promedio de los 12 meses de demanda, en bultos (unidades ÷ empaque)."""
+    cols = [f"demanda mes {i}" for i in range(1, 13) if f"demanda mes {i}" in df.columns]
+    if not cols:
+        return pd.Series(np.nan, index=df.index, dtype=float)
+    unidades = pd.concat([_serie_num(df, c) for c in cols], axis=1).mean(axis=1)
+    empaque = _serie_num(df, "empaque").replace(0, np.nan)
+    return unidades / empaque
+
+
+def calcular_meses_inventario_final(df: pd.DataFrame) -> pd.Series:
+    """Meses de cobertura = inventario final (bultos) ÷ demanda promedio mensual (bultos)."""
+    inventario = _serie_num(df, COL_INVENTARIO_FINAL)
+    demanda = calcular_demanda_promedio_mensual_bultos(df).replace(0, np.nan)
+    meses = inventario / demanda
+    return meses.replace([np.inf, -np.inf], np.nan)
+
+
+def tabla_meses_inventario(df: pd.DataFrame, corte: int) -> pd.DataFrame:
+    """Artículos con más meses de inventario que el corte elegido."""
+    cols = [
+        c
+        for c in ("codigo", "descripcion", "categoria", "subcategoria", "proveedor")
+        if c in df.columns
+    ]
+    out = df.loc[:, cols].copy() if cols else pd.DataFrame(index=df.index)
+    out[COL_INVENTARIO_FINAL] = _serie_num(df, COL_INVENTARIO_FINAL)
+    out["demanda promedio mensual bultos"] = calcular_demanda_promedio_mensual_bultos(df)
+    out[COL_MESES_INVENTARIO_FINAL] = calcular_meses_inventario_final(df)
+    visibles = out[out[COL_MESES_INVENTARIO_FINAL] > float(corte)].copy()
+    return visibles.sort_values(COL_MESES_INVENTARIO_FINAL, ascending=False)
+
+
+def render_meses_inventario(df: pd.DataFrame, params: dict[str, Any]) -> None:
+    """Herramienta: cobertura en meses a partir del inventario final."""
+    del params
+    st.markdown("### Meses de inventario")
+    st.caption(
+        "Fórmula: **meses de inventario** = "
+        "`inventario final bulto` ÷ demanda promedio mensual en bultos "
+        "(promedio de los 12 meses de demanda ÷ `empaque`). "
+        "Un clic filtra y grafica todos los artículos por encima de ese corte. "
+        "No cambia la cantidad a comprar."
+    )
+
+    faltan = [
+        c
+        for c in ("inventario final bulto", "empaque", "demanda mes 1")
+        if c not in df.columns
+    ]
+    if faltan:
+        st.error(
+            "Faltan columnas en el Excel para calcular: "
+            + ", ".join(f"`{c}`" for c in faltan)
+        )
+        return
+
+    corte = st.radio(
+        "Mostrar artículos con más de",
+        options=list(CORTES_MESES_INVENTARIO),
+        format_func=lambda n: f"Más de {n} meses",
+        horizontal=True,
+        key="inv_meses_inventario_corte",
+    )
+    tabla = tabla_meses_inventario(df, int(corte))
+    meses_todos = calcular_meses_inventario_final(df)
+    con_demanda = int(meses_todos.notna().sum())
+    c1, c2, c3 = st.columns(3)
+    c1.metric("SKUs", f"{_n_skus(df):,}")
+    c2.metric("Con demanda", f"{con_demanda:,}")
+    c3.metric(f"Más de {int(corte)} meses", f"{len(tabla):,}")
+
+    if tabla.empty:
+        st.info(
+            f"Ningún artículo supera {int(corte)} meses de inventario "
+            "con el inventario final y la demanda mensual en bultos."
+        )
+        return
+
+    st.markdown(f"#### Gráfico · más de {int(corte)} meses")
+    n_bars = len(tabla)
+    xs = tabla["codigo"].map(lambda v: "" if pd.isna(v) else str(v).strip())
+    if "descripcion" in tabla.columns:
+        hover = (
+            xs
+            + " · "
+            + tabla["descripcion"].astype(str)
+            + "<br>Meses: "
+            + tabla[COL_MESES_INVENTARIO_FINAL].map(lambda v: f"{float(v):,.1f}")
+            + "<br>Inventario final: "
+            + tabla[COL_INVENTARIO_FINAL].map(lambda v: f"{float(v):,.1f}")
+            + "<br>Demanda mensual: "
+            + tabla["demanda promedio mensual bultos"].map(lambda v: f"{float(v):,.2f}")
+        )
+    else:
+        hover = xs
+    ys = tabla[COL_MESES_INVENTARIO_FINAL].astype(float)
+    font_ejes = _font_ejes_px()
+    font_barras = _font_barras_px()
+    max_len = int(xs.str.len().max()) if len(xs) else 0
+    angulo_x = _angulo_etiquetas_x_skus(n_bars, max_len)
+    mostrar_valores = n_bars <= 24
+    fig = go.Figure(
+        go.Bar(
+            x=xs,
+            y=ys,
+            marker=dict(color=_colores_azul_barras(n_bars), cornerradius=4, line=dict(width=0)),
+            text=ys if mostrar_valores else None,
+            texttemplate="%{y:,.1f}" if mostrar_valores else None,
+            textposition="outside" if mostrar_valores else "none",
+            textfont=dict(color="#e2e8f0", size=font_barras),
+            cliponaxis=False,
+            hovertext=hover,
+            hovertemplate="%{hovertext}<extra></extra>",
+            name="Meses de inventario",
+        )
+    )
+    y_hi = max(float(ys.max()) * 1.18, float(corte) + 1.0)
+    fig.update_layout(
+        title=dict(
+            text=f"Meses de inventario · más de {int(corte)} · {n_bars} artículos",
+            font=dict(size=max(13, font_ejes), color="#f8fafc"),
+            x=0,
+            xanchor="left",
+        ),
+        height=520,
+        width=_ancho_figura_barras(n_bars),
+        paper_bgcolor="#051426",
+        plot_bgcolor="#051426",
+        bargap=_bargap_delgado(n_bars),
+        showlegend=False,
+        margin=dict(l=56, r=28, t=56, b=150 if angulo_x == -90 else 72),
+        xaxis=dict(
+            type="category",
+            title="",
+            tickangle=angulo_x,
+            tickfont=dict(color="#e2e8f0", size=font_ejes),
+            categoryorder="array",
+            categoryarray=xs.tolist(),
+            automargin=True,
+        ),
+        yaxis=dict(
+            title=dict(text="Meses", font=dict(size=font_ejes, color="#e2e8f0")),
+            tickfont=dict(color="#e2e8f0", size=font_ejes),
+            gridcolor="#1e293b",
+            range=[0.0, y_hi],
+            zeroline=True,
+            zerolinecolor="#334155",
+        ),
+    )
+    st.plotly_chart(fig, use_container_width=False)
+    st.caption(
+        f"{n_bars} artículo(s) con más de {int(corte)} meses. "
+        "Los que no tienen demanda mensual quedan fuera."
+    )
     _dataframe_misma_foto(tabla)
 
 

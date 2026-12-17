@@ -1636,6 +1636,7 @@ VISTA_SKUS_COMPRAR = skus_a_comprar.VISTA_NOMBRE
 VISTA_STOCK_SEGURIDAD = skus_a_comprar.HERRAMIENTA_STOCK_SEGURIDAD
 VISTA_DEMANDA_TR = skus_a_comprar.HERRAMIENTA_DEMANDA_TR
 VISTA_CANTIDAD_MINIMA = skus_a_comprar.HERRAMIENTA_CANTIDAD_MINIMA
+VISTA_MESES_INVENTARIO = skus_a_comprar.HERRAMIENTA_MESES_INVENTARIO
 VISTA_ASISTENTE_LRI = skus_a_comprar.HERRAMIENTA_ASISTENTE
 DECISIONES_VISTA = [VISTA_PRINCIPAL, VISTA_SKUS_COMPRAR]
 # Herramientas según la decisión activa (cambio radical de menú).
@@ -1653,6 +1654,7 @@ _HERRAMIENTAS_SKUS_EXCLUSIVAS = (
     VISTA_STOCK_SEGURIDAD,
     VISTA_DEMANDA_TR,
     VISTA_CANTIDAD_MINIMA,
+    VISTA_MESES_INVENTARIO,
     VISTA_ASISTENTE_LRI,
 )
 OPCIONES_VISTA = [
@@ -1661,6 +1663,7 @@ OPCIONES_VISTA = [
     VISTA_STOCK_SEGURIDAD,
     VISTA_DEMANDA_TR,
     VISTA_CANTIDAD_MINIMA,
+    VISTA_MESES_INVENTARIO,
     VISTA_ASISTENTE_LRI,
 ]
 _VISTAS_LEGACY = {
@@ -1687,6 +1690,7 @@ VISTAS: dict[str, Callable[[pd.DataFrame, dict], None]] = {
     VISTA_STOCK_SEGURIDAD: skus_a_comprar.render_stock_seguridad,
     VISTA_DEMANDA_TR: skus_a_comprar.render_demanda_tiempo_entrega,
     VISTA_CANTIDAD_MINIMA: skus_a_comprar.render_cantidad_minima,
+    VISTA_MESES_INVENTARIO: skus_a_comprar.render_meses_inventario,
     VISTA_ASISTENTE_LRI: _vista_asistente_lri,
 }
 
@@ -1764,6 +1768,10 @@ def _render_navegacion_sidebar() -> None:
         elif nombre == VISTA_CANTIDAD_MINIMA:
             help_txt = (
                 "Cantidad mínima = stock de seguridad + demanda en el TR."
+            )
+        elif nombre == VISTA_MESES_INVENTARIO:
+            help_txt = (
+                "Meses de inventario = inventario final bulto ÷ demanda promedio mensual en bultos."
             )
         else:
             help_txt = f"Abre la ventana «{nombre}»."

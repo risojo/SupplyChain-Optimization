@@ -37,7 +37,7 @@
 
 | Archivo | Resultado |
 |---------|-----------|
-| `skus_a_comprar.py` | Cantidad a comprar (columna en color), filtros, gráfico, export Excel |
+| `skus_a_comprar.py` | Cantidad a comprar (columna en color), filtros, gráfico, export Excel, y cobertura en meses de inventario (inventario final ÷ demanda mensual en bultos) |
 
 Excel de compra: Ítem/SKU, Descripción, Proveedor, Categoría, Subcategoría, Cantidad a comprar.
 
